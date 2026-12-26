@@ -2,9 +2,9 @@
 /**
  * Publish this folder to GitHub without git.
  *
- * The machine this plugin was built on has no git binary, so the repository is
- * created through the GitHub REST API instead: blobs → tree → commit → ref. One
- * commit, no history rewriting, no force-push.
+ * This helper publishes through the GitHub REST API: blobs → tree → commit →
+ * ref. It works from a source folder without a local checkout, makes one
+ * commit, and never rewrites history or force-pushes.
  *
  * Usage:
  *   GITHUB_TOKEN=... node scripts/publish-github.mjs --repo dsh-response-injector --dry-run
@@ -20,9 +20,11 @@
  * The token needs the `repo` scope. It is never printed.
  */
 import { readFileSync, readdirSync } from 'node:fs';
-import { join, relative, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { dirname, join, relative, sep } from 'node:path';
 
 const API = 'https://api.github.com';
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
 const args = process.argv.slice(2);
 const flag = (name) => args.includes(`--${name}`);
@@ -33,7 +35,7 @@ const value = (name, fallback) => {
 
 const token = process.env.GITHUB_TOKEN ?? '';
 const dryRun = !flag('push');
-const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
 const repoName = value('repo', pkg.name);
 const branch = value('branch', 'main');
 const privateRepo = flag('private');
@@ -57,7 +59,8 @@ async function call(method, path, body) {
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await response.text();
-  const json = text === '' ? null : JSON.parse(text);
+  let json = null;
+  try { json = text === '' ? null : JSON.parse(text); } catch { json = { message: text }; }
   if (!response.ok) {
     const message = json?.message ?? text;
     const error = new Error(`${method} ${path} → ${response.status}: ${message}`);
@@ -85,7 +88,7 @@ function collectFiles(root) {
   return files.map((file) => ({ path: relative(root, file).split(sep).join('/'), full: file }));
 }
 
-const files = collectFiles('.').filter((file) => file.path !== 'package-lock.json');
+const files = collectFiles(ROOT).filter((file) => file.path !== 'package-lock.json');
 console.log(`plan: ${files.length} files → ${repoName}@${branch}${dryRun ? ' (dry run)' : ''}`);
 for (const file of files) console.log(`  ${file.path}`);
 
@@ -99,7 +102,10 @@ const owner = value('owner', user.login);
 console.log(`authenticated as ${owner}`);
 
 try {
-  await call('POST', '/user/repos', {
+  const createPath = owner.toLowerCase() === user.login.toLowerCase()
+    ? '/user/repos'
+    : `/orgs/${encodeURIComponent(owner)}/repos`;
+  await call('POST', createPath, {
     name: repoName,
     description: pkg.description,
     private: privateRepo,
@@ -109,7 +115,12 @@ try {
   console.log(`created repository ${owner}/${repoName}`);
 } catch (error) {
   if (error.status !== 422) throw error;
-  console.log(`repository ${owner}/${repoName} already exists, committing on top of it`);
+  try {
+    await call('GET', `/repos/${owner}/${repoName}`);
+    console.log(`repository ${owner}/${repoName} already exists, committing on top of it`);
+  } catch {
+    throw error;
+  }
 }
 
 // Parent commit, so a re-run adds a commit instead of rewriting history.
@@ -135,7 +146,7 @@ for (const file of files) {
 
 const treeResult = await call('POST', `/repos/${owner}/${repoName}/git/trees`, { tree });
 const commit = await call('POST', `/repos/${owner}/${repoName}/git/commits`, {
-  message: `${pkg.name} ${pkg.version}\n\nInitial release: canned replies without a model call.\n`,
+  message: `${pkg.name} ${pkg.version}\n\n${parents.length === 0 ? 'Initial release' : 'Maintenance update'}: canned replies without a model call.\n`,
   tree: treeResult.sha,
   parents,
 });

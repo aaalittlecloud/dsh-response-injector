@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -144,6 +144,19 @@ test('simple mode intercepts the next user turn and consumes the arm', async () 
   ctx.cleanup();
 });
 
+test('armed replies report Unicode character counts', async () => {
+  const ctx = setup();
+  const reply = '😀'.repeat(20_000);
+  const armedBody = await call(ctx, '/state', 'POST', { reply });
+  assert.equal(armedBody.ok, true);
+  assert.equal(armedBody.armed.replyLength, 20_000);
+
+  const tooLong = await call(ctx, '/state', 'POST', { reply: `${reply}x` });
+  assert.equal(tooLong.ok, false);
+  assert.equal(tooLong.code, 'reply-too-long');
+  ctx.cleanup();
+});
+
 test('an unarmed session passes straight through to the model', () => {
   const ctx = setup();
   const { result, nextCalls } = triggerStream(ctx, { sessionId: 's1', messages: [userMessage] });
@@ -214,6 +227,34 @@ test('the config route persists settings and validates the mode', async () => {
   ctx.cleanup();
 });
 
+test('persisted config is loaded by a fresh plugin instance', async () => {
+  const dir = mkdtempSync(join(home, 'reload-'));
+  const previousHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = dir;
+  const first = makeCtx();
+  const second = makeCtx();
+  try {
+    apply(first);
+    await call(first, '/config', 'POST', {
+      mode: 'free',
+      autoReset: false,
+      sequence: [{ type: 'reply', text: '跨实例保留' }],
+    });
+    first.disposeAll();
+
+    apply(second);
+    const state = await call(second, '/state', 'GET');
+    assert.equal(state.config.mode, 'free');
+    assert.equal(state.config.autoReset, false);
+    assert.deepEqual(state.config.sequence, [{ type: 'reply', text: '跨实例保留', delayMs: 0 }]);
+  } finally {
+    first.disposeAll();
+    second.disposeAll();
+    process.env.DSH_HOME = previousHome;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('legacy enabled flag still maps onto the modes', async () => {
   const ctx = setup();
   await call(ctx, '/config', 'POST', { enabled: false });
@@ -236,6 +277,16 @@ test('disabled mode blocks arming and any interception', async () => {
   await call(ctx, '/config', 'POST', { mode: 'simple' });
   await call(ctx, '/state', 'POST', { reply: '预设的回复' });
   assert.equal(triggerStream(ctx, { sessionId: 's1', messages: [userMessage] }).nextCalls, 0);
+  ctx.cleanup();
+});
+
+test('changing modes clears an arm created by the previous mode', async () => {
+  const ctx = setup();
+  await call(ctx, '/state', 'POST', { sessionId: 's1', reply: 'old mode' });
+  await call(ctx, '/config', 'POST', { mode: 'free' });
+  const state = await call(ctx, '/state', 'GET');
+  assert.equal(state.armed, null, 'a mode switch must not preserve an incompatible arm');
+  assert.equal(triggerStream(ctx, { sessionId: 's1', messages: [userMessage] }).nextCalls, 1);
   ctx.cleanup();
 });
 
@@ -483,4 +534,22 @@ test('disposers clean the routes and hooks up', () => {
   assert.equal(ctx.hooks.get('llm/stream').length, 1);
   ctx.cleanup();
   assert.equal(ctx.routes.length, 0);
+});
+
+test('config writes report a persistence failure instead of claiming success', async () => {
+  const blocker = join(home, 'config-path-blocker');
+  writeFileSync(blocker, 'not a directory', 'utf8');
+  const previousHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = blocker;
+  const ctx = makeCtx();
+  try {
+    apply(ctx);
+    const result = await call(ctx, '/config', 'POST', { mode: 'free' });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'persist-failed');
+  } finally {
+    ctx.disposeAll();
+    process.env.DSH_HOME = previousHome;
+    rmSync(blocker, { force: true });
+  }
 });

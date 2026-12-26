@@ -41,7 +41,7 @@ dsh plugin --profile <profile> add dsh-response-injector
 git clone https://github.com/aaaLittleCloud/dsh-response-injector
 dsh plugin --profile dev add file:./dsh-response-injector
 
-npm test    # 17 个宿主逻辑测试，无需网络
+npm test    # 24 个宿主逻辑测试，无需网络
 ```
 
 ## 引用

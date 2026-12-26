@@ -20,7 +20,7 @@
  * request's last message must be a `user` message, and the arm is one-shot.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -36,6 +36,10 @@ const MAX_BLOCK_CHARS = 2000;
 const MAX_SEQUENCE_CHARS = 8000;
 const MAX_REPLY_CHARS = 20_000;
 const MAX_DELAY_MS = 60_000;
+
+function charLength(text) {
+  return [...text].length;
+}
 
 function log(message) {
   try {
@@ -76,7 +80,7 @@ function normalizeBlock(raw) {
   if (!BLOCK_TYPES.includes(raw.type)) return null;
   if (typeof raw.text !== 'string' || raw.text.trim() === '') return null;
   const text = raw.text;
-  if ([...text].length > MAX_BLOCK_CHARS) return null;
+  if (charLength(text) > MAX_BLOCK_CHARS) return null;
   const delayMs = Number.isInteger(raw.delayMs) && raw.delayMs >= 0 && raw.delayMs <= MAX_DELAY_MS
     ? raw.delayMs
     : 0;
@@ -114,7 +118,7 @@ function sequenceError(raw) {
     if (typeof block.text !== 'string' || block.text.trim() === '') {
       return { code: 'block-empty', params: { index: i + 1, type: block.type } };
     }
-    if ([...block.text].length > MAX_BLOCK_CHARS) {
+    if (charLength(block.text) > MAX_BLOCK_CHARS) {
       return { code: 'block-too-long', params: { index: i + 1 } };
     }
   }
@@ -126,7 +130,7 @@ function sequenceError(raw) {
       return { code: 'consecutive-replies', params: { a: i + 1, b: i + 2 } };
     }
   }
-  const total = raw.reduce((sum, block) => sum + [...block.text].length, 0);
+  const total = raw.reduce((sum, block) => sum + charLength(block.text), 0);
   if (total > MAX_SEQUENCE_CHARS) return { code: 'too-many-chars' };
   return null;
 }
@@ -173,12 +177,20 @@ function loadConfig() {
 }
 
 function saveConfig(config) {
+  let temporaryFile;
   try {
     const file = configFile();
     mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+    // Write-and-rename keeps readers from seeing a partially-written JSON
+    // document if the process is interrupted during persistence.
+    temporaryFile = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
+    writeFileSync(temporaryFile, `${JSON.stringify(config, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
+    renameSync(temporaryFile, file);
     return true;
   } catch (error) {
+    if (temporaryFile !== undefined) {
+      try { unlinkSync(temporaryFile); } catch { /* best-effort cleanup */ }
+    }
     log(`failed to persist config: ${error instanceof Error ? error.message : String(error)}`);
     return false;
   }
@@ -249,7 +261,7 @@ export function apply(ctx) {
       },
       armed: armed === null
         ? null
-        : { sessionId: armed.sessionId, kind: armed.kind, replyLength: armed.kind === 'simple' ? armed.reply.length : null, armedAt: armed.armedAt },
+        : { sessionId: armed.sessionId, kind: armed.kind, replyLength: armed.kind === 'simple' ? charLength(armed.reply) : null, armedAt: armed.armedAt },
       diagnostics: { ...diagnostics },
     };
   }
@@ -278,11 +290,11 @@ export function apply(ctx) {
         if (reply === null || reply.trim() === '') {
           return json({ ok: false, code: 'reply-empty', error: 'reply must be a non-empty string' }, 400);
         }
-        if ([...reply].length > MAX_REPLY_CHARS) {
+        if (charLength(reply) > MAX_REPLY_CHARS) {
           return json({ ok: false, code: 'reply-too-long', error: `reply is longer than ${MAX_REPLY_CHARS} characters` }, 400);
         }
         armed = { sessionId, kind: 'simple', reply, sequence: [], armedAt: Date.now() };
-        log(`armed simple for ${sessionId ?? 'any session'} (${[...reply].length} chars)`);
+        log(`armed simple for ${sessionId ?? 'any session'} (${charLength(reply)} chars)`);
         return json(publicState());
       }
 
@@ -331,8 +343,12 @@ export function apply(ctx) {
       }
       if (!changed) return json({ ok: false, error: 'pass mode, enabled, sequence and/or autoReset' }, 400);
 
+      const modeChanged = next.mode !== config.mode;
       Object.assign(config, next);
-      saveConfig(config);
+      if (modeChanged) armed = null;
+      if (!saveConfig(config)) {
+        return json({ ok: false, code: 'persist-failed', error: '配置保存失败，请检查本地配置目录权限' }, 503);
+      }
       if (config.mode === 'disabled') armed = null;
       log(`config: mode=${config.mode} blocks=${config.sequence.length}`);
       return json({ ok: true, config: { ...config } });

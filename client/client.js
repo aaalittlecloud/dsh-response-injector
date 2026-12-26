@@ -126,6 +126,7 @@ window.__ModuleLoader__.load({
           'last-not-reply': '最后一步须为「回复」。',
           'consecutive-replies': (p) => `第 ${p.a}、${p.b} 步连续「回复」。`,
           'too-many-chars': '总字数超 8000。',
+          'persist-failed': '无法保存本地配置，请检查配置目录权限。',
         },
       },
       en: {
@@ -228,6 +229,7 @@ window.__ModuleLoader__.load({
           'last-not-reply': 'Last step must be a Reply.',
           'consecutive-replies': (p) => `Steps ${p.a}, ${p.b} are consecutive replies.`,
           'too-many-chars': 'Total exceeds 8000 chars.',
+          'persist-failed': 'Could not save local configuration. Check the config directory permissions.',
         },
       },
     }
@@ -481,13 +483,20 @@ window.__ModuleLoader__.load({
       const [blocks, setBlocks] = useState([])
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
+      // Keep config writes in order. Textareas emit changes faster than a
+      // local API round-trip, so independent fetches could otherwise finish
+      // out of order and restore an older draft over a newer one.
+      const saveChainRef = useRef(Promise.resolve())
+      const draftRevisionRef = useRef(0)
+      const savedRevisionRef = useRef(0)
 
       const refresh = () =>
         api('/state')
           .then((body) => {
             setConfig(body.config)
             setArmed(body.armed)
-            if (Array.isArray(body.config.sequence) && body.config.sequence.length > 0) {
+            if (draftRevisionRef.current === savedRevisionRef.current
+              && Array.isArray(body.config.sequence) && body.config.sequence.length > 0) {
               setBlocks(body.config.sequence.map((block) => ({ ...block })))
             }
           })
@@ -523,11 +532,23 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const setMode = (mode) => saveConfig({ mode })
+      const setMode = async (mode) => {
+        await saveChainRef.current
+        return saveConfig({ mode })
+      }
 
       const persistBlocks = async (next) => {
         setBlocks(next)
-        return saveConfig({ mode: 'free', sequence: next })
+        const revision = draftRevisionRef.current + 1
+        draftRevisionRef.current = revision
+        saveChainRef.current = saveChainRef.current
+          .catch(() => false)
+          .then(async () => {
+            const saved = await saveConfig({ mode: 'free', sequence: next })
+            if (saved && revision === draftRevisionRef.current) savedRevisionRef.current = revision
+            return saved
+          })
+        return saveChainRef.current
       }
 
       const addBlock = () => persistBlocks([...blocks, { type: 'think', text: '', delayMs: 0 }])
@@ -548,7 +569,12 @@ window.__ModuleLoader__.load({
         setBusy(true)
         setError('')
         try {
-          await api('/config', { method: 'POST', body: JSON.stringify({ mode: 'free', sequence: blocks }) })
+          // Finish any queued draft write before arming. This guarantees that
+          // a just-edited sequence and the armed snapshot agree.
+          await saveChainRef.current
+          const saved = await saveConfig({ mode: 'free', sequence: blocks })
+          if (!saved) throw new Error('failed to save sequence')
+          savedRevisionRef.current = draftRevisionRef.current
           await api('/state', { method: 'POST', body: JSON.stringify({ useSequence: true }) })
           await refresh()
         } catch (cause) {
@@ -578,8 +604,7 @@ window.__ModuleLoader__.load({
           }
         }
         const next = [{ type: 'reply', text: '', delayMs: 0 }]
-        setBlocks(next)
-        await saveConfig({ mode: 'free', sequence: next })
+        await persistBlocks(next)
         await refresh()
       }
 

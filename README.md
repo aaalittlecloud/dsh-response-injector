@@ -44,7 +44,7 @@ dsh plugin --profile <profile> add dsh-response-injector
 git clone https://github.com/aaaLittleCloud/dsh-response-injector
 dsh plugin --profile dev add file:./dsh-response-injector
 
-npm test    # 17 host-logic tests, offline
+npm test    # 24 host-logic tests, offline
 ```
 
 ## Citation
